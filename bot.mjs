@@ -42,7 +42,12 @@ const NOTIONAL_USD = Math.min(
 const SCORE_THRESHOLD = Number(process.env.BOT_SCORE_THRESHOLD || 0.0015);
 const TAKE_PROFIT = Number(process.env.BOT_TAKE_PROFIT || 0.008); // +0.8%
 const STOP_LOSS = Number(process.env.BOT_STOP_LOSS || 0.005); // -0.5%
-const MAX_HOLD_MINUTES = Number(process.env.BOT_MAX_HOLD_MINUTES || 90);
+// Capped at 45 minutes so round trips can reach >= 10 fills in one
+// session even if every exit waits for the maximum hold.
+const MAX_HOLD_MINUTES = Math.min(
+  Math.max(Number(process.env.BOT_MAX_HOLD_MINUTES || 45), 1),
+  45,
+);
 const MAX_ORDERS_PER_DAY = 20;
 const STATE_PATH = join(dirname(fileURLToPath(import.meta.url)), "bot-state.json");
 
@@ -220,22 +225,55 @@ async function api(method, path, body) {
   return payload;
 }
 
-function asArray(payload, ...keys) {
-  if (Array.isArray(payload)) return payload;
-  for (const key of keys) if (Array.isArray(payload?.[key])) return payload[key];
-  return [];
+// GET /v1/positions returns {"as_of": "...", "items": [{symbol, qty,
+// avg_cost, ...}]} with qty as a decimal string. Accept that shape plus
+// a bare array and {positions: [...]} / {data: [...]} defensively, but
+// treat anything else as an error: silently reading an unrecognized
+// payload as "no positions" would clear the local position and make the
+// bot re-enter every cycle while a position is actually open.
+function parsePositionsPayload(payload) {
+  let list = null;
+  if (Array.isArray(payload)) list = payload;
+  else if (Array.isArray(payload?.items)) list = payload.items;
+  else if (Array.isArray(payload?.positions)) list = payload.positions;
+  else if (Array.isArray(payload?.data)) list = payload.data;
+  if (!list) {
+    throw new Error(
+      `unrecognized /v1/positions shape (keys: ${
+        payload && typeof payload === "object" ? Object.keys(payload).join(",") : typeof payload
+      })`,
+    );
+  }
+  return list.map((p) => {
+    const symbol = typeof p?.symbol === "string" ? p.symbol.trim().toUpperCase() : "";
+    const qty = Number(p?.qty ?? p?.quantity ?? p?.shares);
+    if (!symbol || !Number.isFinite(qty)) {
+      throw new Error("unrecognized position entry in /v1/positions payload");
+    }
+    return {
+      symbol,
+      qty,
+      assetClass: String(p.asset_class || "").toLowerCase(),
+      avgPrice:
+        Number(p.avg_cost ?? p.avg_price ?? p.average_price ?? p.avg_entry_price ?? 0) || null,
+    };
+  });
+}
+
+// A position counts as a stock position for this bot when its symbol is
+// in the basket (whatever asset_class label the API uses), when the API
+// labels it a stock/equity, or — with no label — when the symbol looks
+// like a plain ticker rather than a crypto pair such as BTC-USD.
+function isStockPosition(p) {
+  if (BASKET.includes(p.symbol)) return true;
+  if (["stock", "equity", "us_equity", "stocks"].includes(p.assetClass)) return true;
+  if (p.assetClass) return false;
+  return /^[A-Z][A-Z.]*$/.test(p.symbol);
 }
 
 async function fetchStockPositions() {
   const payload = await api("GET", "/v1/positions");
-  return asArray(payload, "positions", "items", "data")
-    .map((p) => ({
-      symbol: p.symbol,
-      qty: Number(p.qty ?? p.quantity ?? p.shares ?? 0),
-      assetClass: p.asset_class || "stock",
-      avgPrice: Number(p.avg_price ?? p.average_price ?? p.avg_entry_price ?? 0) || null,
-    }))
-    .filter((p) => p.symbol && p.qty !== 0 && p.assetClass === "stock");
+  return parsePositionsPayload(payload).filter((p) => p.qty !== 0 && isStockPosition(p));
 }
 
 // Place one tagged market order. Stocks are sent good-till-cancelled; if
@@ -312,12 +350,15 @@ function printRanking(ranked) {
 
 // Decide whether an open position should be closed, and why.
 function exitReason(position, lastPrice, now = Date.now()) {
+  // Max-hold applies even when the entry price is unknown (e.g. a
+  // position rediscovered from the API without an average cost), so a
+  // position can never be held forever for lack of a price anchor.
+  const heldMinutes = (now - position.openedAt) / 60000;
+  if (heldMinutes >= MAX_HOLD_MINUTES) return `max-hold ${heldMinutes.toFixed(0)}m`;
   if (!position.entryPrice || !lastPrice) return null;
   const move = lastPrice / position.entryPrice - 1;
   if (move >= TAKE_PROFIT) return `take-profit ${pct(move)}`;
   if (move <= -STOP_LOSS) return `stop-loss ${pct(move)}`;
-  const heldMinutes = (now - position.openedAt) / 60000;
-  if (heldMinutes >= MAX_HOLD_MINUTES) return `max-hold ${heldMinutes.toFixed(0)}m`;
   return null;
 }
 
@@ -334,24 +375,60 @@ async function runCycle(state) {
   const priceOf = (symbol) => ranked.find((q) => q.symbol === symbol)?.last;
 
   // Reconcile what we hold: trust the API over local state when live.
+  // Conservative on failure: if the positions fetch fails or its shape
+  // is unrecognized, keep the local position untouched and do not enter
+  // (or exit) this cycle — guessing "flat" here is how a bot re-enters
+  // on top of a position it already holds.
   let held = state.position;
   if (!DRY_RUN) {
-    const positions = await fetchStockPositions();
-    if (positions.length > 0) {
-      const p = positions[0];
+    let positions;
+    try {
+      positions = await fetchStockPositions();
+    } catch (error) {
+      console.log(
+        `positions fetch failed (${error.message}); keeping local state, no trades this cycle`,
+      );
+      return;
+    }
+    const basketPositions = positions.filter((p) => BASKET.includes(p.symbol));
+    if (basketPositions.length > 0) {
+      if (basketPositions.length > 1) {
+        console.log(
+          `warning: ${basketPositions.length} basket positions open ` +
+            `(${basketPositions.map((p) => p.symbol).join(", ")}); managing the largest, no new entries`,
+        );
+      }
+      const p = [...basketPositions].sort(
+        (a, b) => Math.abs(b.qty) * (b.avgPrice || 0) - Math.abs(a.qty) * (a.avgPrice || 0),
+      )[0];
+      const sameAsLocal = state.position?.symbol === p.symbol;
       held = {
         symbol: p.symbol,
         qty: Math.abs(p.qty),
-        entryPrice: state.position?.symbol === p.symbol ? state.position.entryPrice : p.avgPrice,
-        openedAt: state.position?.symbol === p.symbol ? state.position.openedAt : Date.now(),
+        entryPrice: sameAsLocal
+          ? state.position.entryPrice ?? p.avgPrice
+          : p.avgPrice ?? priceOf(p.symbol) ?? null,
+        openedAt: sameAsLocal ? state.position.openedAt : Date.now(),
       };
       state.position = held;
       saveState(state);
-    } else if (held) {
-      console.log(`local position ${held.symbol} not present on API; clearing`);
-      held = null;
-      state.position = null;
-      saveState(state);
+    } else {
+      if (held) {
+        console.log(`local position ${held.symbol} not present on API; clearing`);
+        held = null;
+        state.position = null;
+        saveState(state);
+      }
+      if (positions.length > 0) {
+        // A non-basket stock position is open: the one-position cap
+        // forbids entering until it is gone.
+        console.log(
+          `non-basket stock position open (${positions
+            .map((p) => `${p.qty} ${p.symbol}`)
+            .join(", ")}); not entering`,
+        );
+        return;
+      }
     }
   }
 

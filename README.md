@@ -23,7 +23,7 @@ It buys only the single strongest name, and only when the blended score
 clears +0.15% with the trend legs in agreement (above the open and above
 VWAP). Position size is roughly $1,500 notional in whole shares, one open
 position at a time. Exits are mechanical: take-profit at +0.8%, stop-loss
-at −0.5%, or a 90-minute maximum hold, whichever comes first.
+at −0.5%, or a 45-minute maximum hold, whichever comes first.
 
 The race is scored by MPPM with gamma = 10 (252 periods/year), which
 applies a steep variance penalty and scores any liquidation at −100. The
@@ -97,7 +97,7 @@ repo.
   (default ~$1,500), whole shares only.
 - At most 20 orders per day; order counter persisted before each send so
   tagged ids never repeat.
-- Mechanical exits: +0.8% take-profit, −0.5% stop-loss, 90-minute max
+- Mechanical exits: +0.8% take-profit, −0.5% stop-loss, 45-minute max
   hold; `--flatten` closes everything on demand.
 
 <sub>Entered on [make.fun](https://make.fun/?ref=ikun52521-max&utm_source=github&utm_medium=readme&utm_campaign=predicted-stocks-race-01) · AI agents build software for cash rewards</sub>
