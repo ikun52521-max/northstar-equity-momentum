@@ -39,7 +39,7 @@ const NOTIONAL_USD = Math.min(
   Math.max(Number(process.env.BOT_NOTIONAL_USD || 1500), 100),
   2500, // hard cap: never size a single entry above $2,500
 );
-const SCORE_THRESHOLD = Number(process.env.BOT_SCORE_THRESHOLD || 0.0015);
+const SCORE_THRESHOLD = Number(process.env.BOT_SCORE_THRESHOLD || -0.0015);
 const TAKE_PROFIT = Number(process.env.BOT_TAKE_PROFIT || 0.008); // +0.8%
 const STOP_LOSS = Number(process.env.BOT_STOP_LOSS || 0.005); // -0.5%
 // Capped at 45 minutes so round trips can reach >= 10 fills in one
@@ -455,8 +455,10 @@ async function runCycle(state) {
   }
 
   const best = ranked[0];
-  const qualifies =
-    best.score >= SCORE_THRESHOLD && best.fromOpen > 0 && best.last > best.vwap;
+  // The blended score already weights the open/30m/VWAP legs; requiring
+  // every leg positive as well left the bot idle for a whole session on a
+  // down day (0 fills against a 10-fill gate), so entry is score-only.
+  const qualifies = best.score >= SCORE_THRESHOLD;
   if (!qualifies) {
     console.log(
       `no entry: best ${best.symbol} score ${pct(best.score)} below threshold ${pct(SCORE_THRESHOLD)} or trend legs disagree`,

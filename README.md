@@ -20,10 +20,13 @@ intraday momentum:
 - premium over the day's volume-weighted average price so far (15%).
 
 It buys only the single strongest name, and only when the blended score
-clears +0.15% with the trend legs in agreement (above the open and above
-VWAP). Position size is roughly $1,500 notional in whole shares, one open
-position at a time. Exits are mechanical: take-profit at +0.8%, stop-loss
-at −0.5%, or a 45-minute maximum hold, whichever comes first.
+clears −0.15% (the score already blends the open/30-minute/VWAP legs;
+requiring every leg positive left it idle for a full session on a down
+day, against the race's 10-fill gate). Position size is roughly $1,500
+notional in whole shares, one open position at a time. Exits are
+mechanical: take-profit at +0.8%, stop-loss at −0.5%, or a 45-minute
+maximum hold, whichever comes first (the live run tightens these via
+environment overrides).
 
 The race is scored by MPPM with gamma = 10 (252 periods/year), which
 applies a steep variance penalty and scores any liquidation at −100. The
